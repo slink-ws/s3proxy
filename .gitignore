@@ -1,0 +1,6 @@
+/s3proxy
+/s3probe
+/coverage.out
+/target/
+*.test
+.env
