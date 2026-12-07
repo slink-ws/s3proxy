@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # release/ci/build-apk.sh — собрать Alpine-пакеты s3proxy (x86_64 + aarch64).
-# env: VERSION, REV (default 1), OUT; ключ ~/.abuild/slink-apk.rsa.
+# env: VERSION, REV (default 1), ARCHS (default "x86_64 aarch64"), OUT;
+#      ключ ~/.abuild/slink-apk.rsa.
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -11,6 +12,7 @@ need_cmd go
 VERSION="${VERSION:-$(project_version)}"
 validate_version "$VERSION"
 REV="${REV:-1}"
+ARCHS="${ARCHS:-x86_64 aarch64}"
 OUT="${OUT:-$REL_ROOT/dist}"
 KEY="${HOME}/.abuild/$APK_KEY_NAME"
 [ -f "$KEY" ] || { echo "нет ключа abuild: $KEY (запусти import-secrets.sh --apk)" >&2; exit 1; }
@@ -59,20 +61,23 @@ ln -sf "$SRCDEST/s3proxy-$VERSION.tar.gz" "$PKGDIR/s3proxy-$VERSION.tar.gz"
   SRCDEST="$SRCDEST" abuild checksum
 )
 
-for arch in x86_64 aarch64; do
+for arch in $ARCHS; do
   rm -rf "$REPODEST"
   mkdir -p "$REPODEST"
-  if [ "$arch" = aarch64 ]; then
-    export CHOST=aarch64-alpine-linux-musl
-    export CTARGET=aarch64-alpine-linux-musl
-  else
-    unset CHOST CTARGET || true
-  fi
   (
     cd "$PKGDIR"
-    SRCDEST="$SRCDEST" REPODEST="$REPODEST" \
-      PACKAGER_PRIVKEY="$KEY" \
-      abuild -d -P "$REPODEST"
+    # CHOST/CTARGET выставляем только под целевой arch прямо на вызове abuild,
+    # чтобы одиночная сборка (ARCHS=x86_64) не унаследовала env предыдущей арки.
+    if [ "$arch" = aarch64 ]; then
+      CHOST=aarch64-alpine-linux-musl CTARGET=aarch64-alpine-linux-musl \
+        SRCDEST="$SRCDEST" REPODEST="$REPODEST" \
+        PACKAGER_PRIVKEY="$KEY" \
+        abuild -d -P "$REPODEST"
+    else
+      SRCDEST="$SRCDEST" REPODEST="$REPODEST" \
+        PACKAGER_PRIVKEY="$KEY" \
+        abuild -d -P "$REPODEST"
+    fi
   )
   apkfile="$(find "$REPODEST" -type f -name "s3proxy-$VERSION-r$REV.apk" | head -n1)"
   [ -n "$apkfile" ] || { echo "abuild не создал s3proxy-$VERSION-r$REV.apk для $arch" >&2; exit 1; }

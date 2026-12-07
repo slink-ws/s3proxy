@@ -6,12 +6,27 @@ Homebrew-tap в S3 через сервис `repo-pub`, плюс контейне
 presigned URL, а `repo-pub` выдаёт планы загрузки, публикует и чистит.
 
 ```
-prepare → build (deb + darwin) ─┬→ sign-apt ─┐
-        → build-apk ─────────────┤          ├→ publish → smoke
-        → docker ────────────────┘          │
-                                            └→ tap (только stable, darwin)
+prepare
+  ├─ build-linux-amd64 ─┐
+  ├─ build-linux-arm64 ─┴→ sign-apt ──┐
+  ├─ build-darwin-amd64 ┐             │
+  ├─ build-darwin-arm64 ┘             │
+  ├─ build-apk-x86_64 ──┐             │
+  ├─ build-apk-aarch64 ─┴→ sign-apk ──┤
+  └─ docker-build ────────────────────┤   (собирает временный CI-тег)
+                                      ▼
+                                    gate ─┬→ publish-apt ──┐
+                                          ├→ publish-apk ──┼→ publish-site
+                                          ├→ publish-tap ──┘  (только stable)
+                                          └→ publish-docker   (retag → финальные)
 prune (schedule / workflow_dispatch)
 ```
+
+Сборки идут параллельно. `sign-apt`, `sign-apk` и `docker-build` тоже
+выполняются до `gate`. `gate` — глобальный шлюз без `if`: если любая сборка,
+подпись или `docker-build` упала/пропущена, `gate` пропускается и **ни один
+`publish-*` не стартует**. То есть финальные артефакты не публикуются, пока не
+пройдено всё предшествующее.
 
 ## 0. Матрица артефактов
 
@@ -20,13 +35,21 @@ prune (schedule / workflow_dispatch)
 
 | Артефакт | Где собирается | Раннер / образ | Каталог |
 |---|---|---|---|
-| `.deb` amd64 + arm64 | `build` | `gitea-go` (Go, кросс-компиляция) | apt |
-| darwin `tar.gz` amd64/arm64 | `build` | `gitea-go` (кросс-компиляция Go, CGO_ENABLED=0) | tap |
-| `.apk` x86_64/aarch64 | `build-apk` | `gitea-apk` | apk |
-| образ `linux/amd64` (+ `linux/arm64`) | `docker` | `gitea-go` (docker/buildx) | Docker Hub |
+| `.deb` amd64 / arm64 | `build-linux-amd64` / `build-linux-arm64` | `gitea-go` (Go, кросс-компиляция) | apt |
+| darwin `tar.gz` amd64/arm64 | `build-darwin-amd64` / `build-darwin-arm64` | `gitea-go` (кросс-компиляция Go, CGO_ENABLED=0) | tap |
+| `.apk` x86_64/aarch64 | `build-apk-x86_64` / `build-apk-aarch64` | `gitea-apk` | apk |
+| образ `linux/amd64`+`linux/arm64` | `docker-build` (временный тег) → `publish-docker` (retag) | `gitea-go` (docker/buildx) | Docker Hub |
 
 Правило: всё собирается кросс-компиляцией Go `CGO_ENABLED=0` на amd64-хостах.
-macOS-раннер не нужен: darwin-архивы — обычная кросс-компиляция.
+macOS-раннер не нужен: darwin-архивы — обычная кросс-компиляция на `gitea-go`.
+Каждая build-джоба создаёт свой `SHA256SUMS-<artifact>-<arch>` (например
+`SHA256SUMS-linux-amd64`, `SHA256SUMS-darwin-arm64`, `SHA256SUMS-apk-x86_64`)
+и грузит в staging только свои артефакты — сначала артефакты, затем
+контрольную сумму. `sign-apt`/`sign-apk` после `s3.sh fetch staging staging`
+проверяют `SHA256SUMS*` (любая присутствующая контрольная сумма уже ссылается
+на загруженные файлы; свои — `SHA256SUMS-linux-*` для deb, `SHA256SUMS-apk-*`
+для apk — обязательны), затем строят и подписывают индексы. Остальные сборки
+идут параллельно, поэтому их файлы в снимке staging могут отсутствовать.
 
 ## 1. Раскладка и доступ
 
@@ -99,9 +122,9 @@ release/
     apk-index.sh        merge APKINDEX + abuild-sign → дерево apk/
     prune.sh            ротация live по KEEP_CUR_REVS / KEEP_PREV_VERS
     import-secrets.sh   ключи подписи Gitea → FS джобы (--gpg / --apk)
-    build-deb.sh        deb amd64/arm64
-    build-darwin.sh     darwin tar.gz amd64/arm64
-    build-apk.sh        Alpine .apk x86_64/aarch64 (подпись abuild)
+    build-deb.sh        deb (ARCHS, по умолчанию amd64 arm64)
+    build-darwin.sh     darwin tar.gz (ARCHS, по умолчанию amd64 arm64)
+    build-apk.sh        Alpine .apk (ARCHS, по умолчанию x86_64 aarch64; подпись abuild)
     jq_compat.py        python3-fallback для jq
   apk/APKBUILD          рецепт Alpine
   tap/update-formula.sh формула Homebrew (s3proxy)
@@ -122,10 +145,10 @@ site/                    лендинг s3proxy.slink.ws (index.html, style.css,
 | `REPO_PUB_TOKEN_PUBLISH` | `download-plan`, `publish`, `list` |
 | `REPO_PUB_TOKEN_PRUNE` | `list` + `delete` в `live` |
 | `REPO_GPG_KEY` | base64 приватного GPG-ключа `slink` (sign-apt) |
-| `APK_SIGN_KEY` | base64 приватного RSA для `.apk`/APKINDEX (build-apk) |
+| `APK_SIGN_KEY` | base64 приватного RSA для `.apk`/APKINDEX (build-apk и sign-apk) |
 | `TAP_GITHUB_TOKEN` | push в GitHub-репозиторий tap |
-| `DOCKERHUB_USERNAME` | логин Docker Hub (docker) |
-| `DOCKERHUB_TOKEN` | пароль/токен Docker Hub (docker) |
+| `DOCKERHUB_USERNAME` | логин Docker Hub (docker-build, publish-docker) |
+| `DOCKERHUB_TOKEN` | пароль/токен Docker Hub (docker-build, publish-docker) |
 
 Переменные (vars), необязательные:
 
@@ -139,7 +162,8 @@ site/                    лендинг s3proxy.slink.ws (index.html, style.css,
 | `TAP_REPO_SLUG` | `slink-ws/homebrew-tap` |
 
 Токены и presigned URL передаются `curl` через конфиг на stdin, поэтому не
-попадают в argv. Ключи подписи есть только в sign-джобах; build их не видит.
+попадают в argv. Ключи подписи живут в sign-джобах; `APK_SIGN_KEY` также нужен
+`build-apk-*`, потому что `abuild` подписывает `.apk` уже на сборке.
 
 ## 5. Метки раннеров
 
@@ -148,16 +172,18 @@ gitea-go:docker://cr.slink.ws/builder/gitea-go:1
 gitea-apk:docker://cr.slink.ws/builder/gitea-apk:1
 ```
 
-`prepare`, `build`, `sign-apt`, `docker`, `publish`, `prune` — `gitea-go`
-(нужны `go`, `curl`, `jq`, `apt-get`, `docker`); `build-apk`, `tap` —
-`gitea-apk` (Go + abuild). macOS-раннер не используется.
+`prepare`, `build-linux-*`, `build-darwin-*`, `sign-apt`, `docker-build`,
+`gate`, `publish-apt`, `publish-apk`, `publish-docker`, `publish-site`, `prune`
+— `gitea-go` (нужны `go`, `curl`, `jq`, `apt-get`, `dpkg-deb`, `docker`);
+`build-apk-*`, `sign-apk`, `publish-tap` — `gitea-apk` (Go + abuild).
+macOS-раннер не используется: darwin-архивы кросс-компилируются на `gitea-go`.
 
-`sign-apt` привязан к `environment: signing` — туда кладутся `REPO_GPG_KEY`
-и `REPO_PUB_TOKEN_SIGN`.
+`sign-apt` и `sign-apk` привязаны к `environment: signing` — туда кладутся
+`REPO_GPG_KEY` / `APK_SIGN_KEY` и `REPO_PUB_TOKEN_SIGN`.
 
-`docker`-джоб требует `docker` (и, для мультиарха, `buildx` + qemu `linux/arm64`).
-Если `docker` в образе нет — шаг печатает `SKIP` и не валит пайплайн; если нет
-`buildx`/`linux/arm64` — образ собирается только под `linux/amd64` (см. §11).
+`docker-build` **требует** `docker` + `buildx` + эмуляцию `linux/arm64`
+(qemu/binfmt). Если чего-то нет — джоб падает с понятной ошибкой и
+подсказкой, а `gate`/`publish-*` не запускаются (см. §10).
 
 ## 6. Индексы
 
@@ -184,7 +210,8 @@ gitea-apk:docker://cr.slink.ws/builder/gitea-apk:1
 
 ## 6.1 Сайт проекта
 
-После `publish` apt/apk job `publish` запускает `release/ci/site.sh`. Сайт —
+После `publish-apt`/`publish-apk` (и `publish-tap` на stable) отдельный джоб
+`publish-site` запускает `release/ci/site.sh`. Сайт —
 статический `site/index.html`, `site/style.css`, `site/app.js`; они грузятся в
 бакет `slink-sites` под ключом `s3proxy/<path>` через `PUT /v1/site`
 (роль/токен `publish`). Публично отдаётся на `https://s3proxy.slink.ws/`.
@@ -294,15 +321,26 @@ docker manifest inspect docker.io/slinkgo/s3proxy:latest
 ## 10. Публикация образа
 
 Образ собирается из `Containerfile` (multi-stage: `golang:1.27.4-alpine` →
-`scratch`) и пушится в `docker.io/slinkgo/s3proxy`:
+`scratch`), всегда мультиарх `linux/amd64,linux/arm64`, в
+`docker.io/slinkgo/s3proxy`. Публикация разбита на два шага, чтобы финальные
+теги не появлялись до прохождения `gate`:
 
-- **stable** → теги `<VERSION>` и `latest`;
-- **unstable** → только `<VERSION>-unstable` (`latest` не перезаписывается).
+1. **`docker-build`** (до `gate`) — `docker buildx build --platform
+   linux/amd64,linux/arm64 --push` под **временный CI-тег**:
+   - stable → `<VERSION>-ci-<RUN>`
+   - unstable → `<VERSION>-unstable-ci-<RUN>`
+   где `<RUN>` = `<run_number>-<sha7>`.
+2. **`publish-docker`** (после `gate`) — `docker buildx imagetools create`
+   перетегирует тот же digest в финальные теги:
+   - **stable** → `<VERSION>` и `latest`;
+   - **unstable** → только `<VERSION>-unstable` (`latest` не перезаписывается),
+   затем `docker buildx imagetools inspect` для проверки манифеста.
 
-Мультиарх `linux/amd64,linux/arm64` — через `docker buildx` + qemu, если они
-есть на раннере. Если buildx/arm64 недоступны, образ собирается под
-`linux/amd64`. Если `docker` в образе раннера нет — джоб печатает `SKIP` и не
-валит пайплайн. Ручная пушка (fallback, вне CI):
+`docker-build` **обязательно** требует `docker` + `buildx` + эмуляцию
+`linux/arm64` (qemu/binfmt). Если чего-то нет — джоб падает с actionable-ошибкой
+(`docker run --privileged --rm tonistiigi/binfmt --install arm64`), `gate` и
+`publish-*` не запускаются, финальный образ не обновляется. Ручная пушка
+(fallback, вне CI):
 
 ```bash
 podman build -f Containerfile -t docker.io/slinkgo/s3proxy:latest .
@@ -312,11 +350,16 @@ podman push docker.io/slinkgo/s3proxy:latest
 ## 11. Известные ограничения
 
 - Всё собирается `CGO_ENABLED=0` кросс-компиляцией; нативного macOS-раннера и
-  GUI нет.
-- Docker-джоб требует `docker` в образе `gitea-go`; при его отсутствии образ
-  не публикуется (`SKIP`), остальной релиз проходит.
-- Мультиарх-образ требует `buildx` и qemu `linux/arm64`; иначе — только amd64
-  (в README указано явно).
-- `publish` выполняет smoke на `gitea-go` (debian, без `apk`), поэтому
+  GUI нет — darwin-архивы кросс-компилируются на `gitea-go`.
+- `docker-build` требует `docker` + `buildx` + qemu `linux/arm64` на
+  `gitea-go`. При отсутствии джоб падает (не `SKIP`): без этого финальный
+  мультиарх-образ (`gate` и `publish-docker`) не публикуется, но остальные
+  apt/apk/tap-артефакты собираются и подписываются.
+- `publish-apk` выполняет smoke на `gitea-go` (debian, без `apk`), поэтому
   apk-smoke пропускается с предупреждением (apt-smoke и `gpg --verify` идут
-  всегда). Docker-smoke пропускается, если нет `docker`/`skopeo`/`podman`.
+  всегда). Docker-smoke (`imagetools inspect`) — в `publish-docker`.
+- Ни один финальный артефакт (apt/apk/tap/docker/сайт) не публикуется, если
+  любая сборка, подпись или `docker-build` завершились неуспешно: `gate`
+  пропускается по умолчанию, а `publish-site` дополнительно требует успеха
+  `publish-apt` и `publish-apk` (и `publish-tap` на stable; на unstable tap
+  отсутствует и сайт публикуется без него).

@@ -38,6 +38,9 @@ env:
   GITHUB_REPO: ${{ vars.GITHUB_REPO || 'slinkgo/s3proxy' }}
   TAP_REPO_SLUG: ${{ vars.TAP_REPO_SLUG || 'slink-ws/homebrew-tap' }}
 
+# DAG: prepare → 6 параллельных сборок → sign-apt/sign-apk + docker-build →
+# gate → publish-* (только при полном успехе всего предыдущего).
+# Ни один финальный тег/артефакт не появляется до прохождения gate.
 jobs:
   prepare:
     if: ${{ github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.task != 'prune') }}
@@ -168,17 +171,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "channel=$channel version=$version rev_apt=$rev_apt rev_apk=$rev_apk run=$run publish=$do_publish"
 
-  build:
+  build-linux-amd64:
     runs-on: [gitea-go]
     needs: [prepare]
     if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
     env:
-      CHANNEL: ${{ needs.prepare.outputs.channel }}
-      VERSION: ${{ needs.prepare.outputs.version }}
-      DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
-      REV_APT: ${{ needs.prepare.outputs.rev_apt }}
-      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
-      RUN: ${{ needs.prepare.outputs.run }}
+      VERSION: ${{ needs.prepare.outputs.deb_version }}
+      REV: ${{ needs.prepare.outputs.rev_apt }}
       REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
     steps:
       - uses: actions/checkout@v4
@@ -187,39 +186,141 @@ jobs:
       - name: tools
         shell: bash
         run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
-      - name: build deb (amd64 + arm64)
+      - name: build deb (amd64)
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$DEB_VERSION" REV="$REV_APT" OUT=dist release/ci/build-deb.sh
-      - name: build darwin tarballs (amd64 + arm64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="$VERSION" REV="$REV_APT" TAP_VER="$TAP_VER" OUT=dist \
-            release/ci/build-darwin.sh
+          ARCHS=amd64 OUT=dist release/ci/build-deb.sh
       - name: checksums
         shell: bash
         run: |
           set -euo pipefail
-          ( cd dist && sha256sum ./*.deb ./*.tar.gz > SHA256SUMS )
-          cat dist/SHA256SUMS
-      - name: upload staging
+          ( cd dist && sha256sum ./*.deb > SHA256SUMS-linux-amd64 )
+          cat dist/SHA256SUMS-linux-amd64
+      - name: upload staging (artifacts)
         shell: bash
         run: |
           set -euo pipefail
-          release/ci/upload.sh staging dist/*
+          release/ci/upload.sh staging dist/*.deb
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-linux-amd64
 
-  build-apk:
-    runs-on: [gitea-apk]
-    needs: [prepare, build]
-    if: ${{ needs.prepare.result == 'success' }}
+  build-linux-arm64:
+    runs-on: [gitea-go]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
     env:
-      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.deb_version }}
+      REV: ${{ needs.prepare.outputs.rev_apt }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: build deb (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHS=arm64 OUT=dist release/ci/build-deb.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.deb > SHA256SUMS-linux-arm64 )
+          cat dist/SHA256SUMS-linux-arm64
+      - name: upload staging (artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*.deb
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-linux-arm64
+
+  build-darwin-amd64:
+    runs-on: [gitea-go]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      REV_APK: ${{ needs.prepare.outputs.rev_apk }}
-      RUN: ${{ needs.prepare.outputs.run }}
-      REPO_PUB_TOKEN_SIGN: ${{ secrets.REPO_PUB_TOKEN_SIGN }}
+      REV: ${{ needs.prepare.outputs.rev_apt }}
+      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: build darwin tarball (amd64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHS=amd64 OUT=dist release/ci/build-darwin.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.tar.gz > SHA256SUMS-darwin-amd64 )
+          cat dist/SHA256SUMS-darwin-amd64
+      - name: upload staging (artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*.tar.gz dist/*.sha256
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-darwin-amd64
+
+  build-darwin-arm64:
+    runs-on: [gitea-go]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      REV: ${{ needs.prepare.outputs.rev_apt }}
+      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: build darwin tarball (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHS=arm64 OUT=dist release/ci/build-darwin.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.tar.gz > SHA256SUMS-darwin-arm64 )
+          cat dist/SHA256SUMS-darwin-arm64
+      - name: upload staging (artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*.tar.gz dist/*.sha256
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-darwin-arm64
+
+  build-apk-x86_64:
+    runs-on: [gitea-apk]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      REV: ${{ needs.prepare.outputs.rev_apk }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
       APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
     steps:
       - uses: actions/checkout@v4
@@ -231,24 +332,68 @@ jobs:
       - name: import apk key
         shell: bash
         run: release/ci/import-secrets.sh --apk
-      - name: build .apk
-        shell: bash
-        run: VERSION="$VERSION" REV="$REV_APK" OUT=dist release/ci/build-apk.sh
-      - name: apk indexes
-        if: ${{ needs.prepare.outputs.do_publish == 'true' }}
-        shell: bash
-        run: release/ci/apk-index.sh "$CHANNEL" dist out
-      - name: upload signed apk
-        if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+      - name: build .apk (x86_64)
         shell: bash
         run: |
           set -euo pipefail
-          cd out
-          UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed apk $(find apk -type f)
+          ARCHS=x86_64 OUT=dist release/ci/build-apk.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.apk > SHA256SUMS-apk-x86_64 )
+          cat dist/SHA256SUMS-apk-x86_64
+      - name: upload staging (artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*.apk
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-apk-x86_64
+
+  build-apk-aarch64:
+    runs-on: [gitea-apk]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      REV: ${{ needs.prepare.outputs.rev_apk }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
+      APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || sudo apk add --no-cache jq
+      - name: import apk key
+        shell: bash
+        run: release/ci/import-secrets.sh --apk
+      - name: build .apk (aarch64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHS=aarch64 OUT=dist release/ci/build-apk.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.apk > SHA256SUMS-apk-aarch64 )
+          cat dist/SHA256SUMS-apk-aarch64
+      - name: upload staging (artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*.apk
+      - name: upload staging (checksum)
+        shell: bash
+        run: release/ci/upload.sh staging dist/SHA256SUMS-apk-aarch64
 
   sign-apt:
     runs-on: [gitea-go]
-    needs: [prepare, build]
+    needs: [prepare, build-linux-amd64, build-linux-arm64]
     if: ${{ needs.prepare.outputs.do_publish == 'true' }}
     environment: signing
     env:
@@ -274,9 +419,17 @@ jobs:
           set -euo pipefail
           release/ci/s3.sh fetch staging staging
           cd staging/dist
-          for f in SHA256SUMS SHA256SUMS.*; do
-            if [ -e "$f" ]; then sha256sum -c "$f"; fi
+          # build-джобы грузят контрольные суммы ПОСЛЕ своих артефактов, поэтому
+          # любой присутствующий SHA256SUMS* уже ссылается на загруженные файлы
+          # (параллельные apk/darwin могут быть ещё не залиты — они просто
+          # отсутствуют в снимке staging).
+          found=0
+          for f in SHA256SUMS*; do
+            [ -e "$f" ] || continue
+            sha256sum -c "$f"
+            case "$f" in SHA256SUMS-linux-*) found=1 ;; esac
           done
+          [ "$found" = 1 ] || { echo "sign-apt: нет SHA256SUMS-linux-* в staging" >&2; exit 1; }
       - name: build apt indexes
         shell: bash
         run: |
@@ -289,73 +442,126 @@ jobs:
           cd out
           UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed apt $(find apt -type f)
 
-  docker:
-    # Образ публикуется только при publish=true (иначе docker-джоб не стартует).
-    # stable → <VERSION> и latest; unstable → <VERSION>-unstable (latest не трогаем).
+  sign-apk:
+    runs-on: [gitea-apk]
+    needs: [prepare, build-apk-x86_64, build-apk-aarch64]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    environment: signing
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_SIGN: ${{ secrets.REPO_PUB_TOKEN_SIGN }}
+      APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || sudo apk add --no-cache jq
+      - name: import apk key
+        shell: bash
+        run: release/ci/import-secrets.sh --apk
+      - name: fetch staging + verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/s3.sh fetch staging staging
+          cd staging/dist
+          # build-джобы грузят контрольные суммы ПОСЛЕ своих артефактов, поэтому
+          # любой присутствующий SHA256SUMS* уже ссылается на загруженные файлы.
+          found=0
+          for f in SHA256SUMS*; do
+            [ -e "$f" ] || continue
+            sha256sum -c "$f"
+            case "$f" in SHA256SUMS-apk-*) found=1 ;; esac
+          done
+          [ "$found" = 1 ] || { echo "sign-apk: нет SHA256SUMS-apk-* в staging" >&2; exit 1; }
+      - name: build apk indexes
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/apk-index.sh "$CHANNEL" staging/dist out
+      - name: upload signed apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed apk $(find apk -type f)
+
+  docker-build:
+    # Собирает мультиарх образ и пушит ВРЕМЕННЫЙ тег (<VERSION>[-unstable]-ci-<RUN>).
+    # Финальные теги ставит publish-docker только после gate.
     runs-on: [gitea-go]
     needs: [prepare]
     if: ${{ needs.prepare.outputs.do_publish == 'true' }}
     env:
       CHANNEL: ${{ needs.prepare.outputs.channel }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      RUN: ${{ needs.prepare.outputs.run }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.git_ref }}
-      - name: docker available?
-        id: docker
+      - name: require buildx + linux/arm64 emulation
         shell: bash
         run: |
-          if command -v docker >/dev/null 2>&1; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "SKIP: в образе раннера нет docker — образ не собран" >&2
+          set -euo pipefail
+          command -v docker >/dev/null 2>&1 || {
+            echo "docker не найден в образе раннера — нужен docker + buildx" >&2; exit 1; }
+          if ! docker buildx version >/dev/null 2>&1; then
+            echo "docker buildx недоступен: нужен buildx-плагин (или docker 19.03+ с buildx)" >&2
+            exit 1
+          fi
+          if ! docker buildx ls 2>/dev/null | grep -q 'linux/arm64'; then
+            echo "в текущем buildx нет linux/arm64. Включите эмуляцию: docker run --privileged --rm tonistiigi/binfmt --install arm64 (или apt-get install -y qemu-user-static binfmt-support) и пересоздайте builder (docker buildx create --use)" >&2
+            exit 1
           fi
       - name: login
-        if: ${{ steps.docker.outputs.ok == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] \
             || { echo "нет DOCKERHUB_USERNAME/DOCKERHUB_TOKEN" >&2; exit 1; }
           printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-      - name: build and push
-        if: ${{ steps.docker.outputs.ok == 'true' }}
+      - name: build and push temporary tag
         shell: bash
         run: |
           set -euo pipefail
           IMAGE="docker.io/slinkgo/s3proxy"
-          tags=()
           if [ "$CHANNEL" = stable ]; then
-            tags=("$VERSION" latest)
+            tmp="$VERSION-ci-$RUN"
           else
-            tags=("$VERSION-unstable")
+            tmp="$VERSION-unstable-ci-$RUN"
           fi
-          build_args=()
-          for t in "${tags[@]}"; do build_args+=(-t "$IMAGE:$t"); done
-          if docker buildx version >/dev/null 2>&1 \
-             && docker buildx ls 2>/dev/null | grep -qE 'linux/arm64'; then
-            echo "buildx + linux/arm64 доступны — мультиарх"
-            docker buildx build --platform linux/amd64,linux/arm64 \
-              -f Containerfile "${build_args[@]}" --push .
-          else
-            echo "buildx/linux/arm64 недоступны — собираю linux/amd64" >&2
-            docker build -f Containerfile "${build_args[@]}" .
-            for t in "${tags[@]}"; do docker push "$IMAGE:$t"; done
-          fi
-          printf 'pushed: %s\n' "${tags[@]/#/$IMAGE:}"
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            -f Containerfile -t "$IMAGE:$tmp" --push .
+          echo "pushed temporary: $IMAGE:$tmp"
 
-  publish:
+  gate:
+    # Пропускается (default needs-семантика), если хоть одна сборка, любая из
+    # двух подписей или docker-build не завершились успехом. Ничего финального
+    # до этого джоба не публикуется.
     runs-on: [gitea-go]
-    needs: [prepare, sign-apt, build-apk, docker]
+    needs: [prepare, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, build-apk-x86_64, build-apk-aarch64, sign-apt, sign-apk, docker-build]
+    outputs:
+      channel: ${{ steps.gate.outputs.channel }}
+    steps:
+      - id: gate
+        name: gate
+        shell: bash
+        run: |
+          echo "all builds, both signing jobs and docker build succeeded — publishing"
+          echo "channel=${{ needs.prepare.outputs.channel }}" >> "$GITHUB_OUTPUT"
+
+  publish-apt:
+    runs-on: [gitea-go]
+    needs: [prepare, gate]
     if: ${{ needs.prepare.outputs.do_publish == 'true' }}
     env:
       CHANNEL: ${{ needs.prepare.outputs.channel }}
-      VERSION: ${{ needs.prepare.outputs.version }}
-      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
       RUN: ${{ needs.prepare.outputs.run }}
       REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
     steps:
@@ -370,12 +576,6 @@ jobs:
       - name: publish apt
         shell: bash
         run: release/ci/s3.sh publish apt
-      - name: publish apk
-        shell: bash
-        run: release/ci/s3.sh publish apk
-      - name: publish site
-        shell: bash
-        run: release/ci/site.sh
       - name: smoke apt (gpg + apt-get download)
         shell: bash
         run: |
@@ -400,6 +600,26 @@ jobs:
               -o Dir::State::Lists="$tmp/lists" -o Dir::State::status="$tmp/status" \
               -o Dir::Cache="$tmp/cache" s3proxy )
           ls -l "$tmp/dl"
+
+  publish-apk:
+    runs-on: [gitea-go]
+    needs: [prepare, gate]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: |
+          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: publish apk
+        shell: bash
+        run: release/ci/s3.sh publish apk
       - name: smoke apk (apk fetch)
         shell: bash
         run: |
@@ -414,25 +634,10 @@ jobs:
           ( cd "$tmp/dl" && "$APK" fetch --keys-dir "$tmp/keys" \
               --repository "$APK_BASE_URL/$CHANNEL" "$APK_PACKAGES" )
           ls -l "$tmp/dl"
-      - name: smoke docker (manifest inspect)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "$CHANNEL" = stable ]; then tag="$VERSION"; else tag="$VERSION-unstable"; fi
-          ref="docker.io/slinkgo/s3proxy:$tag"
-          if command -v docker >/dev/null 2>&1; then
-            docker manifest inspect "$ref" >/dev/null && echo "docker manifest ok: $ref"
-          elif command -v skopeo >/dev/null 2>&1; then
-            skopeo inspect "docker://$ref" >/dev/null && echo "skopeo inspect ok: $ref"
-          elif command -v podman >/dev/null 2>&1; then
-            podman manifest inspect "$ref" >/dev/null && echo "podman manifest ok: $ref"
-          else
-            echo "SKIP: нет docker/skopeo/podman — smoke docker не выполнен" >&2
-          fi
 
-  tap:
+  publish-tap:
     runs-on: [gitea-apk]
-    needs: [prepare, build]
+    needs: [prepare, gate]
     if: ${{ needs.prepare.outputs.do_publish == 'true' && needs.prepare.outputs.channel == 'stable' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -501,6 +706,62 @@ jobs:
             git -c user.name="s3proxy-ci" -c user.email="dev@slink.ws" commit -m "s3proxy $TAP_VER"
             git push origin HEAD < /dev/null
           fi
+
+  publish-docker:
+    # Перетегирует временный CI-образ в финальные теги только после gate.
+    # stable → <VERSION> и latest; unstable → <VERSION>-unstable.
+    runs-on: [gitea-go]
+    needs: [prepare, gate]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: login
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] \
+            || { echo "нет DOCKERHUB_USERNAME/DOCKERHUB_TOKEN" >&2; exit 1; }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+      - name: retag temporary → final
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="docker.io/slinkgo/s3proxy"
+          if [ "$CHANNEL" = stable ]; then
+            tmp="$VERSION-ci-$RUN"
+            docker buildx imagetools create \
+              -t "$IMAGE:$VERSION" -t "$IMAGE:latest" "$IMAGE:$tmp"
+            final="$VERSION"
+          else
+            tmp="$VERSION-unstable-ci-$RUN"
+            final="$VERSION-unstable"
+            docker buildx imagetools create -t "$IMAGE:$final" "$IMAGE:$tmp"
+          fi
+          docker buildx imagetools inspect "$IMAGE:$final"
+          echo "retagged: $IMAGE:$tmp → $final"
+
+  publish-site:
+    # Запускается всегда, если apt/apk опубликованы; на unstable publish-tap
+    # пропускается, поэтому stable-условие проверяет tap отдельно.
+    runs-on: [gitea-go]
+    needs: [gate, publish-apt, publish-apk, publish-tap]
+    if: ${{ always() && needs.gate.result == 'success' && needs.publish-apt.result == 'success' && needs.publish-apk.result == 'success' && (needs.gate.outputs.channel != 'stable' || needs.publish-tap.result == 'success') }}
+    env:
+      CHANNEL: ${{ needs.gate.outputs.channel }}
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: publish site
+        shell: bash
+        run: release/ci/site.sh
 
   prune:
     runs-on: [gitea-go]
