@@ -24,7 +24,7 @@ mkdir -p "$TAP_REPO/Formula"
 cat > "$TAP_REPO/Formula/$TAP_FORMULA_CLI.rb" <<EOF
 class S3proxy < Formula
   desc "Authenticating S3 gateway for Mattermost media"
-  homepage "https://github.com/slinkgo/s3proxy"
+  homepage "https://github.com/slink-ws/s3proxy"
   version "$TAP_VER"
   license "MIT"
 

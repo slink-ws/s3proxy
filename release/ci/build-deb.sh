@@ -55,7 +55,7 @@ Maintainer: slink <repo@slink.ws>
 Installed-Size: $size
 Section: utils
 Priority: optional
-Homepage: https://github.com/slinkgo/s3proxy
+Homepage: https://github.com/slink-ws/s3proxy
 Description: Authenticating S3 gateway for Mattermost media
  s3proxy verifies SigV4 and aws-chunked signatures from Mattermost and
  streams requests to a backend S3 with the provider key, without buffering.

@@ -168,5 +168,5 @@ Optional vars: `REPO_PUB_URL`, `APT_BASE_URL`, `APK_BASE_URL`, `TAP_BASE_URL`, `
 ### GitHub mirror
 
 The canonical repo is Gitea (`git.slink.ws/slink/s3proxy`). It is mirrored to
-GitHub (`github.com/slinkgo/s3proxy`) as a public read-only copy. The release
+GitHub (`github.com/slink-ws/s3proxy`) as a public read-only copy. The release
 pipeline runs on Gitea; only the Homebrew formula is pushed to the tap repo.
