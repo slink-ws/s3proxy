@@ -4,3 +4,26 @@
 /target/
 *.test
 .env
+
+# ключи подписи: коммитятся только скрипты, приватные ключи — никогда
+release/keys/*
+!release/keys/README.md
+!release/keys/generate.sh
+!release/keys/to-gitea.sh
+
+# релизные рабочие каталоги (build/sign/publish)
+/out/
+/staging/
+/dist/
+/release/dist/
+/release/.work/
+
+# экспортированные публичные ключи и рабочие файлы пакетов
+release/apt/
+release/apk/*.apk
+release/apk/*.rsa.pub
+release/apk/stage/
+release/apk/tmp/
+release/tap/dist/
+
+__pycache__/

@@ -1,0 +1,35 @@
+name: site
+
+# Отдельная выкатка статического сайта (site/) без полного релиза.
+# Версии берутся из живых индексов apt/tap (см. release/ci/site.sh),
+# поэтому пайплайн не зависит от сборки пакетов.
+# Запуск только вручную: Actions → site → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'только показать версии и URL, ничего не загружать'
+        type: boolean
+        default: false
+
+env:
+  REPO_PUB_URL: ${{ vars.REPO_PUB_URL || 'https://repo.slink.ws' }}
+
+jobs:
+  deploy-site:
+    runs-on: [gitea-go]
+    env:
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: publish site
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            export DRY_RUN=1
+          fi
+          release/ci/site.sh

@@ -1,0 +1,519 @@
+name: release
+
+# Запуск только вручную: кнопка Run workflow с параметрами.
+# На push/теги ничего не собирается — релиз это осознанное действие.
+# Stable: ref = master или тег vX.Y.Z. Unstable: develop, feature/*, fix/*,
+# chore/*, refactor/*. Артефакты идут через S3 + repo-pub (без rsync/ssh и
+# Gitea Packages). Еженедельный schedule выполняет только prune.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'канал (stable — master или тег, unstable — рабочая ветка)'
+        type: choice
+        options: [stable, unstable]
+        default: unstable
+      ref:
+        description: 'git ref (ветка/тег); пусто — ветка запуска'
+        required: false
+        default: ''
+      rev:
+        description: 'переопределить ревизию R'
+        required: false
+        default: ''
+      publish:
+        description: 'публиковать после сборки'
+        type: boolean
+        default: true
+      task:
+        description: 'release или prune'
+        type: choice
+        options: [release, prune]
+        default: release
+  schedule:
+    - cron: '0 4 * * 1'
+
+env:
+  REPO_PUB_URL: ${{ vars.REPO_PUB_URL || 'https://repo.slink.ws' }}
+  GITHUB_REPO: ${{ vars.GITHUB_REPO || 'slinkgo/s3proxy' }}
+  TAP_REPO_SLUG: ${{ vars.TAP_REPO_SLUG || 'slink-ws/homebrew-tap' }}
+
+jobs:
+  prepare:
+    if: ${{ github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.task != 'prune') }}
+    runs-on: [gitea-go]
+    outputs:
+      skip: ${{ steps.meta.outputs.skip }}
+      channel: ${{ steps.meta.outputs.channel }}
+      version: ${{ steps.meta.outputs.version }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      rev_apt: ${{ steps.meta.outputs.rev_apt }}
+      rev_apk: ${{ steps.meta.outputs.rev_apk }}
+      tap_ver: ${{ steps.meta.outputs.tap_ver }}
+      run: ${{ steps.meta.outputs.run }}
+      do_publish: ${{ steps.meta.outputs.do_publish }}
+      git_ref: ${{ steps.meta.outputs.git_ref }}
+    env:
+      INPUT_CHANNEL: ${{ inputs.channel }}
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_REV: ${{ inputs.rev }}
+      INPUT_PUBLISH: ${{ inputs.publish }}
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+      - name: tools
+        shell: bash
+        run: |
+          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - id: meta
+        name: channel, version, revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          source release/ci/common.sh
+
+          ref="${INPUT_REF:-${GITHUB_REF}}"
+          is_tag=0; branch=""; ref_name=""
+          case "$ref" in
+            refs/tags/*) is_tag=1; ref_name="${ref#refs/tags/}" ;;
+            refs/heads/*) branch="${ref#refs/heads/}" ;;
+            v[0-9]*) is_tag=1; ref_name="$ref" ;;
+            *) branch="$ref" ;;
+          esac
+
+          channel="${INPUT_CHANNEL:-}"
+          if [ -z "$channel" ]; then
+            if [ "$is_tag" = 1 ]; then
+              channel=stable
+            else
+              case "$branch" in
+                master) channel=stable ;;
+                develop|feature/*|fix/*|chore/*|refactor/*) channel=unstable ;;
+                *) echo "не удалось определить канал для ref='$ref'; задайте channel" >&2; exit 1 ;;
+              esac
+            fi
+          fi
+
+          case "$channel" in
+            stable)
+              if [ "$is_tag" = 0 ] && [ "$branch" != master ]; then
+                echo "stable допускает тег v* или ветку master, получено '$ref'" >&2
+                exit 1
+              fi ;;
+            unstable)
+              if [ "$is_tag" = 1 ]; then
+                echo "unstable не выпускается с тега ($ref)" >&2; exit 1
+              fi
+              case "$branch" in
+                develop|feature/*|fix/*|chore/*|refactor/*) ;;
+                *) echo "unstable: ветка '$branch' не разрешена" >&2; exit 1 ;;
+              esac ;;
+            *) echo "channel: stable|unstable, получено '$channel'" >&2; exit 1 ;;
+          esac
+
+          file_version="$(tr -d ' \n' < VERSION)"
+          validate_version "$file_version"
+          if [ "$is_tag" = 1 ]; then
+            tag_ver="${ref_name#v}"
+            if [ "$tag_ver" != "$file_version" ]; then
+              echo "VERSION ($file_version) не совпадает с тегом ($ref_name)" >&2
+              exit 1
+            fi
+          fi
+          version="$file_version"
+          deb_version="$(channel_deb_version "$channel" "$version")"
+
+          suite="$channel"
+          if [ -n "${INPUT_REV:-}" ]; then
+            rev_apt="$INPUT_REV"
+            rev_apk="$INPUT_REV"
+          else
+            # Ревизия выпуска — общая для apt, apk и tap, поэтому берём максимум
+            # по всем поддеревьям версии: tap не чистится prune и его имена
+            # (X.Y.Z.R) иммутабельны, иначе повторный выпуск упрётся в 409.
+            apt_keys="$(release/ci/s3.sh list "live/$PROJECT/apt/pool/$suite/" publish)"
+            rev_apt=$(( $(printf '%s\n' "$apt_keys" | max_deb_rev "$deb_version") + 1 ))
+            apk_keys="$(release/ci/s3.sh list "live/$PROJECT/apk/$suite/" publish)"
+            rev_apk=$(( $(printf '%s\n' "$apk_keys" | max_apk_rev "$version") + 1 ))
+            tap_keys="$(release/ci/s3.sh list "live/$PROJECT/tap/" publish)"
+            rev_tap=$(( $(printf '%s\n' "$tap_keys" | max_tap_rev "$version") + 1 ))
+            rev_max="$rev_apt"
+            if [ "$rev_apk" -gt "$rev_max" ]; then rev_max="$rev_apk"; fi
+            if [ "$rev_tap" -gt "$rev_max" ]; then rev_max="$rev_tap"; fi
+            rev_apt="$rev_max"
+            rev_apk="$rev_max"
+          fi
+          [[ "$rev_apt" =~ ^[0-9]+$ && "$rev_apk" =~ ^[0-9]+$ ]] || { echo "rev должен быть числом" >&2; exit 1; }
+
+          run="${GITHUB_RUN_NUMBER:-0}-${GITHUB_SHA:0:7}"
+          tap_ver="$(tap_ver "$version" "$rev_apt")"
+          if [ "$is_tag" = 1 ]; then git_ref="$ref_name"; else git_ref="$branch"; fi
+          do_publish="${INPUT_PUBLISH:-true}"
+          [ "$do_publish" = true ] || [ "$do_publish" = false ] || { echo "publish: true|false" >&2; exit 1; }
+
+          {
+            echo "skip=false"
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "deb_version=$deb_version"
+            echo "rev_apt=$rev_apt"
+            echo "rev_apk=$rev_apk"
+            echo "tap_ver=$tap_ver"
+            echo "run=$run"
+            echo "do_publish=$do_publish"
+            echo "git_ref=$git_ref"
+          } >> "$GITHUB_OUTPUT"
+          echo "channel=$channel version=$version rev_apt=$rev_apt rev_apk=$rev_apk run=$run publish=$do_publish"
+
+  build:
+    runs-on: [gitea-go]
+    needs: [prepare]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
+      REV_APT: ${{ needs.prepare.outputs.rev_apt }}
+      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_BUILD: ${{ secrets.REPO_PUB_TOKEN_BUILD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: build deb (amd64 + arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$DEB_VERSION" REV="$REV_APT" OUT=dist release/ci/build-deb.sh
+      - name: build darwin tarballs (amd64 + arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$VERSION" REV="$REV_APT" TAP_VER="$TAP_VER" OUT=dist \
+            release/ci/build-darwin.sh
+      - name: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.deb ./*.tar.gz > SHA256SUMS )
+          cat dist/SHA256SUMS
+      - name: upload staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/upload.sh staging dist/*
+
+  build-apk:
+    runs-on: [gitea-apk]
+    needs: [prepare, build]
+    if: ${{ needs.prepare.result == 'success' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      REV_APK: ${{ needs.prepare.outputs.rev_apk }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_SIGN: ${{ secrets.REPO_PUB_TOKEN_SIGN }}
+      APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || sudo apk add --no-cache jq
+      - name: import apk key
+        shell: bash
+        run: release/ci/import-secrets.sh --apk
+      - name: build .apk
+        shell: bash
+        run: VERSION="$VERSION" REV="$REV_APK" OUT=dist release/ci/build-apk.sh
+      - name: apk indexes
+        if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+        shell: bash
+        run: release/ci/apk-index.sh "$CHANNEL" dist out
+      - name: upload signed apk
+        if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed apk $(find apk -type f)
+
+  sign-apt:
+    runs-on: [gitea-go]
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    environment: signing
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_SIGN: ${{ secrets.REPO_PUB_TOKEN_SIGN }}
+      REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: |
+          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+          command -v apt-ftparchive >/dev/null || { apt-get update -qq && apt-get install -y -qq apt-utils; }
+      - name: import gpg key
+        shell: bash
+        run: release/ci/import-secrets.sh --gpg
+      - name: fetch staging + verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/s3.sh fetch staging staging
+          cd staging/dist
+          for f in SHA256SUMS SHA256SUMS.*; do
+            if [ -e "$f" ]; then sha256sum -c "$f"; fi
+          done
+      - name: build apt indexes
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/apt-index.sh "$CHANNEL" staging/dist out
+      - name: upload signed apt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed apt $(find apt -type f)
+
+  docker:
+    # Образ публикуется только при publish=true (иначе docker-джоб не стартует).
+    # stable → <VERSION> и latest; unstable → <VERSION>-unstable (latest не трогаем).
+    runs-on: [gitea-go]
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: docker available?
+        id: docker
+        shell: bash
+        run: |
+          if command -v docker >/dev/null 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "SKIP: в образе раннера нет docker — образ не собран" >&2
+          fi
+      - name: login
+        if: ${{ steps.docker.outputs.ok == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] \
+            || { echo "нет DOCKERHUB_USERNAME/DOCKERHUB_TOKEN" >&2; exit 1; }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+      - name: build and push
+        if: ${{ steps.docker.outputs.ok == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="docker.io/slinkgo/s3proxy"
+          tags=()
+          if [ "$CHANNEL" = stable ]; then
+            tags=("$VERSION" latest)
+          else
+            tags=("$VERSION-unstable")
+          fi
+          build_args=()
+          for t in "${tags[@]}"; do build_args+=(-t "$IMAGE:$t"); done
+          if docker buildx version >/dev/null 2>&1 \
+             && docker buildx ls 2>/dev/null | grep -qE 'linux/arm64'; then
+            echo "buildx + linux/arm64 доступны — мультиарх"
+            docker buildx build --platform linux/amd64,linux/arm64 \
+              -f Containerfile "${build_args[@]}" --push .
+          else
+            echo "buildx/linux/arm64 недоступны — собираю linux/amd64" >&2
+            docker build -f Containerfile "${build_args[@]}" .
+            for t in "${tags[@]}"; do docker push "$IMAGE:$t"; done
+          fi
+          printf 'pushed: %s\n' "${tags[@]/#/$IMAGE:}"
+
+  publish:
+    runs-on: [gitea-go]
+    needs: [prepare, sign-apt, build-apk, docker]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' }}
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: |
+          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+          command -v gpg >/dev/null || { apt-get update -qq && apt-get install -y -qq gnupg; }
+      - name: publish apt
+        shell: bash
+        run: release/ci/s3.sh publish apt
+      - name: publish apk
+        shell: bash
+        run: release/ci/s3.sh publish apk
+      - name: publish site
+        shell: bash
+        run: release/ci/site.sh
+      - name: smoke apt (gpg + apt-get download)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source release/settings.env
+          tmp="$(mktemp -d)"
+          install -d "$tmp/lists/partial" "$tmp/cache" "$tmp/dl"
+          curl -fsS "$APT_BASE_URL/$GPG_KEY_ID.gpg" -o "$tmp/key.gpg"
+          curl -fsS "$APT_BASE_URL/dists/$CHANNEL/Release" -o "$tmp/Release"
+          curl -fsS "$APT_BASE_URL/dists/$CHANNEL/Release.gpg" -o "$tmp/Release.gpg"
+          curl -fsS "$APT_BASE_URL/dists/$CHANNEL/InRelease" -o "$tmp/InRelease"
+          gpg --no-default-keyring --keyring "$tmp/key.gpg" --verify "$tmp/Release.gpg" "$tmp/Release"
+          gpg --no-default-keyring --keyring "$tmp/key.gpg" --verify "$tmp/InRelease"
+          echo "deb [signed-by=$tmp/key.gpg] $APT_BASE_URL $CHANNEL main" > "$tmp/sources.list"
+          : > "$tmp/status"
+          apt-get update \
+            -o Dir::Etc::sourcelist="$tmp/sources.list" -o Dir::Etc::sourceparts="-" \
+            -o Dir::State::Lists="$tmp/lists" -o Dir::State::status="$tmp/status" \
+            -o Dir::Cache="$tmp/cache"
+          ( cd "$tmp/dl" && apt-get download \
+              -o Dir::Etc::sourcelist="$tmp/sources.list" -o Dir::Etc::sourceparts="-" \
+              -o Dir::State::Lists="$tmp/lists" -o Dir::State::status="$tmp/status" \
+              -o Dir::Cache="$tmp/cache" s3proxy )
+          ls -l "$tmp/dl"
+      - name: smoke apk (apk fetch)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source release/settings.env
+          if command -v apk >/dev/null 2>&1; then APK=apk
+          elif command -v apk.static >/dev/null 2>&1; then APK=apk.static
+          else echo "SKIP: в образе нет apk/apk.static — apk smoke не выполнен" >&2; exit 0
+          fi
+          tmp="$(mktemp -d)"; install -d "$tmp/keys" "$tmp/dl"
+          curl -fsS "$APK_BASE_URL/$APK_KEY_NAME.pub" -o "$tmp/keys/$APK_KEY_NAME.pub"
+          ( cd "$tmp/dl" && "$APK" fetch --keys-dir "$tmp/keys" \
+              --repository "$APK_BASE_URL/$CHANNEL" "$APK_PACKAGES" )
+          ls -l "$tmp/dl"
+      - name: smoke docker (manifest inspect)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = stable ]; then tag="$VERSION"; else tag="$VERSION-unstable"; fi
+          ref="docker.io/slinkgo/s3proxy:$tag"
+          if command -v docker >/dev/null 2>&1; then
+            docker manifest inspect "$ref" >/dev/null && echo "docker manifest ok: $ref"
+          elif command -v skopeo >/dev/null 2>&1; then
+            skopeo inspect "docker://$ref" >/dev/null && echo "skopeo inspect ok: $ref"
+          elif command -v podman >/dev/null 2>&1; then
+            podman manifest inspect "$ref" >/dev/null && echo "podman manifest ok: $ref"
+          else
+            echo "SKIP: нет docker/skopeo/podman — smoke docker не выполнен" >&2
+          fi
+
+  tap:
+    runs-on: [gitea-apk]
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.do_publish == 'true' && needs.prepare.outputs.channel == 'stable' }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAP_VER: ${{ needs.prepare.outputs.tap_ver }}
+      RUN: ${{ needs.prepare.outputs.run }}
+      REPO_PUB_TOKEN_SIGN: ${{ secrets.REPO_PUB_TOKEN_SIGN }}
+      REPO_PUB_TOKEN_PUBLISH: ${{ secrets.REPO_PUB_TOKEN_PUBLISH }}
+      TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+      TAP_REPO_SLUG: ${{ vars.TAP_REPO_SLUG || 'slink-ws/homebrew-tap' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || sudo apk add --no-cache jq
+      - name: fetch darwin staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          release/ci/s3.sh fetch staging staging dist
+      - name: collect tap tarballs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release/tap/dist; mkdir -p release/tap/dist
+          cp staging/dist/s3proxy-"$TAP_VER"-darwin-*.tar.gz release/tap/dist/
+          cp staging/dist/s3proxy-"$TAP_VER"-darwin-*.tar.gz.sha256 release/tap/dist/
+          ls -l release/tap/dist
+      - name: upload signed tap
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf out/tap; mkdir -p out/tap
+          cp release/tap/dist/* out/tap/
+          cd out
+          UPLOAD_BASE="$PWD" ../release/ci/upload.sh signed tap $(find tap -type f)
+      - name: publish tap
+        shell: bash
+        run: release/ci/s3.sh publish tap
+      - name: update formula and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          source release/settings.env
+          [ -n "${TAP_GITHUB_TOKEN:-}" ] || { echo "нет TAP_GITHUB_TOKEN" >&2; exit 1; }
+          export TAP_GITHUB_TOKEN
+          ASKPASS="$(mktemp)"; chmod 700 "$ASKPASS"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat > "$ASKPASS" <<'EOF'
+          #!/bin/sh
+          case "${1:-}" in
+            *[Uu]sername*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$TAP_GITHUB_TOKEN" ;;
+          esac
+          EOF
+          export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
+          CLONE="$PWD/.work/tap-repo"
+          rm -rf "$CLONE"; mkdir -p "$(dirname "$CLONE")"
+          git clone --depth 1 "https://github.com/${TAP_REPO_SLUG}.git" "$CLONE" < /dev/null
+          export TAP_REPO="$CLONE"
+          release/tap/update-formula.sh "$TAP_VER"
+          cd "$TAP_REPO"
+          git add "Formula/$TAP_FORMULA_CLI.rb"
+          if ! git diff --cached --quiet; then
+            git -c user.name="s3proxy-ci" -c user.email="dev@slink.ws" commit -m "s3proxy $TAP_VER"
+            git push origin HEAD < /dev/null
+          fi
+
+  prune:
+    runs-on: [gitea-go]
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.task == 'prune') }}
+    env:
+      KEEP_CUR_REVS: '3'
+      KEEP_PREV_VERS: '2'
+      REPO_PUB_TOKEN_PRUNE: ${{ secrets.REPO_PUB_TOKEN_PRUNE }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        shell: bash
+        run: command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+      - name: prune live
+        shell: bash
+        run: release/ci/prune.sh

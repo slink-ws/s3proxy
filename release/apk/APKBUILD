@@ -1,0 +1,34 @@
+# Maintainer: slink <repo@slink.ws>
+pkgname=s3proxy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Authenticating S3 gateway for Mattermost media"
+url="https://github.com/slinkgo/s3proxy"
+arch="x86_64 aarch64"
+license="MIT"
+maintainer="slink <repo@slink.ws>"
+options="!archcheck !strip !tracedeps !check"
+source="s3proxy-$pkgver.tar.gz"
+sha512sums=""
+
+build() {
+	:
+}
+
+package() {
+	local goarch
+	case "$CARCH" in
+		x86_64)  goarch=amd64 ;;
+		aarch64) goarch=arm64 ;;
+		*) error "unsupported arch: $CARCH" ;;
+	esac
+
+	cd "$builddir"
+	CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+		go build -trimpath -buildvcs=false \
+			-ldflags "-s -w -buildid=" \
+			-o "$pkgdir/usr/bin/s3proxy" ./cmd/s3proxy
+
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
