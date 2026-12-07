@@ -67,7 +67,7 @@ https://tap.slink.ws/s3proxy/...
 | Канал | Ветки / ref | apt suite | deb | apk | tap | docker |
 |---|---|---|---|---|---|---|
 | stable | `master`, тег `v*` | `stable` | `X.Y.Z-R` | `X.Y.Z` + `pkgrel=R` | публикуется | `<VERSION>`, `latest` |
-| unstable | `develop`, `feature/*`, `fix/*`, `chore/*`, `refactor/*` | `unstable` | `X.Y.Z~dev-R` | `X.Y.Z` + `pkgrel=R` | не публикуется | `<VERSION>-unstable` |
+| unstable | `master`, `develop`, `feature/*`, `fix/*`, `chore/*`, `refactor/*` | `unstable` | `X.Y.Z~dev-R` | `X.Y.Z` + `pkgrel=R` | не публикуется | `<VERSION>-unstable` |
 
 Guard в `prepare` падает до сборки, если ветка не соответствует каналу.
 `VERSION` обязан совпадать с тегом для stable (`v0.1.0` ↔ `0.1.0`); для
@@ -213,14 +213,14 @@ gitea-apk:docker://cr.slink.ws/builder/gitea-apk:1
 
 | Вход | Значение |
 |---|---|
-| `channel` | `unstable` (по умолчанию) или `stable` |
+| `channel` | `stable` (по умолчанию) или `unstable` |
 | `ref` | ветка/тег; пусто — ветка, из которой запущен workflow |
 | `rev` | переопределить `R` (все репозитории) |
 | `publish` | `false` — только сборка, без sign/publish/docker/tap |
 | `task` | `release` или `prune` |
 
 Guard канала: `stable` требует `ref` = `master` или тег `vX.Y.Z`
-(`VERSION` обязан совпасть с тегом); `unstable` — `develop`, `feature/*`,
+(`VERSION` обязан совпасть с тегом); `unstable` — `master`, `develop`, `feature/*`,
 `fix/*`, `chore/*`, `refactor/*`. Несовпадение падает в `prepare`.
 
 `schedule` (еженедельно) выполняет только `prune`.

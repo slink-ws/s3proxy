@@ -2,14 +2,14 @@ name: release
 
 # Запуск только вручную: кнопка Run workflow с параметрами.
 # На push/теги ничего не собирается — релиз это осознанное действие.
-# Stable: ref = master или тег vX.Y.Z. Unstable: develop, feature/*, fix/*,
-# chore/*, refactor/*. Артефакты идут через S3 + repo-pub (без rsync/ssh и
+# Stable: ref = master или тег vX.Y.Z. Unstable: master, develop, feature/*,
+# fix/*, chore/*, refactor/*. Артефакты идут через S3 + repo-pub (без rsync/ssh и
 # Gitea Packages). Еженедельный schedule выполняет только prune.
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'канал (stable — master или тег, unstable — develop/feature/fix)'
+        description: 'канал (stable — master или тег, unstable — master/develop/feature/fix)'
         type: choice
         options: [stable, unstable]
         default: stable
@@ -108,8 +108,8 @@ jobs:
                 echo "unstable не выпускается с тега ($ref)" >&2; exit 1
               fi
               case "$branch" in
-                develop|feature/*|fix/*|chore/*|refactor/*) ;;
-                *) echo "unstable: ветка '$branch' не разрешена (для master выберите channel=stable)" >&2; exit 1 ;;
+                master|develop|feature/*|fix/*|chore/*|refactor/*) ;;
+                *) echo "unstable: ветка '$branch' не разрешена (master, develop, feature/*, fix/*, chore/*, refactor/*)" >&2; exit 1 ;;
               esac ;;
             *) echo "channel: stable|unstable, получено '$channel'" >&2; exit 1 ;;
           esac
