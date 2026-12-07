@@ -12,7 +12,7 @@ on:
         description: 'канал (stable — master или тег, unstable — master/develop/feature/fix)'
         type: choice
         options: [stable, unstable]
-        default: stable
+        default: unstable
       ref:
         description: 'git ref (ветка/тег); пусто — ветка запуска'
         required: false

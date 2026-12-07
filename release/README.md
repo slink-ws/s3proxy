@@ -213,7 +213,7 @@ gitea-apk:docker://cr.slink.ws/builder/gitea-apk:1
 
 | Вход | Значение |
 |---|---|
-| `channel` | `stable` (по умолчанию) или `unstable` |
+| `channel` | `unstable` (по умолчанию) или `stable` |
 | `ref` | ветка/тег; пусто — ветка, из которой запущен workflow |
 | `rev` | переопределить `R` (все репозитории) |
 | `publish` | `false` — только сборка, без sign/publish/docker/tap |
