@@ -35,7 +35,7 @@ on:
 
 env:
   REPO_PUB_URL: ${{ vars.REPO_PUB_URL || 'https://repo.slink.ws' }}
-  GITHUB_REPO: ${{ vars.GITHUB_REPO || 'slinkgo/s3proxy' }}
+  GITHUB_REPO: ${{ vars.GITHUB_REPO || 'slink-ws/s3proxy' }}
   TAP_REPO_SLUG: ${{ vars.TAP_REPO_SLUG || 'slink-ws/homebrew-tap' }}
 
 # DAG: prepare → 6 параллельных сборок → sign-apt/sign-apk + docker-build →
@@ -492,7 +492,8 @@ jobs:
   docker-build:
     # Собирает мультиарх образ и пушит ВРЕМЕННЫЙ тег (<VERSION>[-unstable]-ci-<RUN>).
     # Финальные теги ставит publish-docker только после gate.
-    runs-on: [gitea-go]
+    # Метка gitea-buildx требует privileged-контейнера (dockerd внутри).
+    runs-on: [gitea-buildx]
     needs: [prepare]
     if: ${{ needs.prepare.outputs.do_publish == 'true' }}
     env:
@@ -505,6 +506,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.git_ref }}
+      - name: start docker and buildx builder
+        shell: bash
+        run: buildx-start
       - name: require buildx + linux/arm64 emulation
         shell: bash
         run: |
@@ -710,7 +714,7 @@ jobs:
   publish-docker:
     # Перетегирует временный CI-образ в финальные теги только после gate.
     # stable → <VERSION> и latest; unstable → <VERSION>-unstable.
-    runs-on: [gitea-go]
+    runs-on: [gitea-buildx]
     needs: [prepare, gate]
     if: ${{ needs.prepare.outputs.do_publish == 'true' }}
     env:

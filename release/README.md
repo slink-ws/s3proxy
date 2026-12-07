@@ -38,7 +38,7 @@ prune (schedule / workflow_dispatch)
 | `.deb` amd64 / arm64 | `build-linux-amd64` / `build-linux-arm64` | `gitea-go` (Go, кросс-компиляция) | apt |
 | darwin `tar.gz` amd64/arm64 | `build-darwin-amd64` / `build-darwin-arm64` | `gitea-go` (кросс-компиляция Go, CGO_ENABLED=0) | tap |
 | `.apk` x86_64/aarch64 | `build-apk-x86_64` / `build-apk-aarch64` | `gitea-apk` | apk |
-| образ `linux/amd64`+`linux/arm64` | `docker-build` (временный тег) → `publish-docker` (retag) | `gitea-go` (docker/buildx) | Docker Hub |
+| образ `linux/amd64`+`linux/arm64` | `docker-build` (временный тег) → `publish-docker` (retag) | `gitea-buildx` (dind + buildx + qemu) | Docker Hub |
 
 Правило: всё собирается кросс-компиляцией Go `CGO_ENABLED=0` на amd64-хостах.
 macOS-раннер не нужен: darwin-архивы — обычная кросс-компиляция на `gitea-go`.
@@ -158,7 +158,7 @@ site/                    лендинг s3proxy.slink.ws (index.html, style.css,
 | `APT_BASE_URL` | `https://apt.slink.ws/s3proxy` |
 | `APK_BASE_URL` | `https://apk.slink.ws/s3proxy` |
 | `TAP_BASE_URL` | `https://tap.slink.ws/s3proxy` |
-| `GITHUB_REPO` | `slinkgo/s3proxy` |
+| `GITHUB_REPO` | `slink-ws/s3proxy` |
 | `TAP_REPO_SLUG` | `slink-ws/homebrew-tap` |
 
 Токены и presigned URL передаются `curl` через конфиг на stdin, поэтому не
@@ -170,20 +170,27 @@ site/                    лендинг s3proxy.slink.ws (index.html, style.css,
 ```
 gitea-go:docker://cr.slink.ws/builder/gitea-go:1
 gitea-apk:docker://cr.slink.ws/builder/gitea-apk:1
+gitea-buildx:docker://cr.slink.ws/builder/gitea-buildx:1
 ```
 
-`prepare`, `build-linux-*`, `build-darwin-*`, `sign-apt`, `docker-build`,
-`gate`, `publish-apt`, `publish-apk`, `publish-docker`, `publish-site`, `prune`
-— `gitea-go` (нужны `go`, `curl`, `jq`, `apt-get`, `dpkg-deb`, `docker`);
-`build-apk-*`, `sign-apk`, `publish-tap` — `gitea-apk` (Go + abuild).
+`gitea-buildx` — privileged-джоб с dockerd внутри; под эту метку нужен
+отдельный раннер с `container.privileged: true` (см. `common/builder`).
+Первый шаг docker-джобов — `buildx-start`.
+
+`prepare`, `build-linux-*`, `build-darwin-*`, `sign-apt`,
+`gate`, `publish-apt`, `publish-apk`, `publish-site`, `prune` — `gitea-go`
+(нужны `go`, `curl`, `jq`, `apt-get`, `dpkg-deb`);
+`build-apk-*`, `sign-apk`, `publish-tap` — `gitea-apk` (Go + abuild);
+`docker-build`, `publish-docker` — `gitea-buildx` (dind + buildx + qemu).
 macOS-раннер не используется: darwin-архивы кросс-компилируются на `gitea-go`.
 
 `sign-apt` и `sign-apk` привязаны к `environment: signing` — туда кладутся
 `REPO_GPG_KEY` / `APK_SIGN_KEY` и `REPO_PUB_TOKEN_SIGN`.
 
-`docker-build` **требует** `docker` + `buildx` + эмуляцию `linux/arm64`
-(qemu/binfmt). Если чего-то нет — джоб падает с понятной ошибкой и
-подсказкой, а `gate`/`publish-*` не запускаются (см. §10).
+`docker-build` и `publish-docker` идут на `gitea-buildx` — privileged-образе
+с dockerd/buildx/qemu. Джоб начинается с `buildx-start`; если контейнер не
+privileged, скрипт падает с хвостом `/var/log/dockerd.log`, а `gate`/`publish-*`
+не запускаются (см. §10).
 
 ## 6. Индексы
 
@@ -336,11 +343,10 @@ docker manifest inspect docker.io/slinkgo/s3proxy:latest
    - **unstable** → только `<VERSION>-unstable` (`latest` не перезаписывается),
    затем `docker buildx imagetools inspect` для проверки манифеста.
 
-`docker-build` **обязательно** требует `docker` + `buildx` + эмуляцию
-`linux/arm64` (qemu/binfmt). Если чего-то нет — джоб падает с actionable-ошибкой
-(`docker run --privileged --rm tonistiigi/binfmt --install arm64`), `gate` и
-`publish-*` не запускаются, финальный образ не обновляется. Ручная пушка
-(fallback, вне CI):
+`docker-build` работает в `gitea-buildx` (dind + buildx + qemu). Джоб
+обязан быть privileged; `buildx-start` поднимает dockerd, регистрирует arm64
+и создаёт builder `ci`. Без этого `gate` и `publish-*` не запускаются,
+финальный образ не обновляется. Ручная пушка (fallback, вне CI):
 
 ```bash
 podman build -f Containerfile -t docker.io/slinkgo/s3proxy:latest .
@@ -351,8 +357,8 @@ podman push docker.io/slinkgo/s3proxy:latest
 
 - Всё собирается `CGO_ENABLED=0` кросс-компиляцией; нативного macOS-раннера и
   GUI нет — darwin-архивы кросс-компилируются на `gitea-go`.
-- `docker-build` требует `docker` + `buildx` + qemu `linux/arm64` на
-  `gitea-go`. При отсутствии джоб падает (не `SKIP`): без этого финальный
+- `docker-build` требует privileged-контейнер (`gitea-buildx`): dockerd
+  внутри джоба. Без privileged джоб падает (не `SKIP`), финальный
   мультиарх-образ (`gate` и `publish-docker`) не публикуется, но остальные
   apt/apk/tap-артефакты собираются и подписываются.
 - `publish-apk` выполняет smoke на `gitea-go` (debian, без `apk`), поэтому
