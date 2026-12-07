@@ -509,20 +509,15 @@ jobs:
       - name: start docker and buildx builder
         shell: bash
         run: buildx-start
-      - name: require buildx + linux/arm64 emulation
+      - name: require buildx
         shell: bash
         run: |
           set -euo pipefail
           command -v docker >/dev/null 2>&1 || {
             echo "docker не найден в образе раннера — нужен docker + buildx" >&2; exit 1; }
-          if ! docker buildx version >/dev/null 2>&1; then
-            echo "docker buildx недоступен: нужен buildx-плагин (или docker 19.03+ с buildx)" >&2
-            exit 1
-          fi
-          if ! docker buildx ls 2>/dev/null | grep -q 'linux/arm64'; then
-            echo "в текущем buildx нет linux/arm64. Включите эмуляцию: docker run --privileged --rm tonistiigi/binfmt --install arm64 (или apt-get install -y qemu-user-static binfmt-support) и пересоздайте builder (docker buildx create --use)" >&2
-            exit 1
-          fi
+          docker info >/dev/null
+          docker buildx version
+          docker buildx inspect --bootstrap >/dev/null
       - name: login
         shell: bash
         run: |

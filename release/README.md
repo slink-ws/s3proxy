@@ -38,7 +38,7 @@ prune (schedule / workflow_dispatch)
 | `.deb` amd64 / arm64 | `build-linux-amd64` / `build-linux-arm64` | `gitea-go` (Go, кросс-компиляция) | apt |
 | darwin `tar.gz` amd64/arm64 | `build-darwin-amd64` / `build-darwin-arm64` | `gitea-go` (кросс-компиляция Go, CGO_ENABLED=0) | tap |
 | `.apk` x86_64/aarch64 | `build-apk-x86_64` / `build-apk-aarch64` | `gitea-apk` | apk |
-| образ `linux/amd64`+`linux/arm64` | `docker-build` (временный тег) → `publish-docker` (retag) | `gitea-buildx` (dind + buildx + qemu) | Docker Hub |
+| образ `linux/amd64`+`linux/arm64` | `docker-build` (временный тег) → `publish-docker` (retag) | `gitea-buildx` (dind + buildx) | Docker Hub |
 
 Правило: всё собирается кросс-компиляцией Go `CGO_ENABLED=0` на amd64-хостах.
 macOS-раннер не нужен: darwin-архивы — обычная кросс-компиляция на `gitea-go`.
@@ -181,14 +181,14 @@ gitea-buildx:docker://cr.slink.ws/builder/gitea-buildx:1
 `gate`, `publish-apt`, `publish-apk`, `publish-site`, `prune` — `gitea-go`
 (нужны `go`, `curl`, `jq`, `apt-get`, `dpkg-deb`);
 `build-apk-*`, `sign-apk`, `publish-tap` — `gitea-apk` (Go + abuild);
-`docker-build`, `publish-docker` — `gitea-buildx` (dind + buildx + qemu).
+`docker-build`, `publish-docker` — `gitea-buildx` (dind + buildx).
 macOS-раннер не используется: darwin-архивы кросс-компилируются на `gitea-go`.
 
 `sign-apt` и `sign-apk` привязаны к `environment: signing` — туда кладутся
 `REPO_GPG_KEY` / `APK_SIGN_KEY` и `REPO_PUB_TOKEN_SIGN`.
 
 `docker-build` и `publish-docker` идут на `gitea-buildx` — privileged-образе
-с dockerd/buildx/qemu. Джоб начинается с `buildx-start`; если контейнер не
+с dockerd/buildx. Джоб начинается с `buildx-start`; если контейнер не
 privileged, скрипт падает с хвостом `/var/log/dockerd.log`, а `gate`/`publish-*`
 не запускаются (см. §10).
 
@@ -343,7 +343,7 @@ docker manifest inspect docker.io/slinkgo/s3proxy:latest
    - **unstable** → только `<VERSION>-unstable` (`latest` не перезаписывается),
    затем `docker buildx imagetools inspect` для проверки манифеста.
 
-`docker-build` работает в `gitea-buildx` (dind + buildx + qemu). Джоб
+`docker-build` работает в `gitea-buildx` (dind + buildx). Джоб
 обязан быть privileged; `buildx-start` поднимает dockerd, регистрирует arm64
 и создаёт builder `ci`. Без этого `gate` и `publish-*` не запускаются,
 финальный образ не обновляется. Ручная пушка (fallback, вне CI):
