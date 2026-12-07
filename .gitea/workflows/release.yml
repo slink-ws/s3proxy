@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'канал (stable — master или тег, unstable — рабочая ветка)'
+        description: 'канал (stable — master или тег, unstable — develop/feature/fix)'
         type: choice
         options: [stable, unstable]
-        default: unstable
+        default: stable
       ref:
         description: 'git ref (ветка/тег); пусто — ветка запуска'
         required: false
@@ -109,7 +109,7 @@ jobs:
               fi
               case "$branch" in
                 develop|feature/*|fix/*|chore/*|refactor/*) ;;
-                *) echo "unstable: ветка '$branch' не разрешена" >&2; exit 1 ;;
+                *) echo "unstable: ветка '$branch' не разрешена (для master выберите channel=stable)" >&2; exit 1 ;;
               esac ;;
             *) echo "channel: stable|unstable, получено '$channel'" >&2; exit 1 ;;
           esac
